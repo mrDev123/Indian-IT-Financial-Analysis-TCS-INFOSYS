@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+TCS vs Infosys | FY2021-FY2026 | Python financial analysis and QA
+Project owner: Devendra Singh Mandloi (portfolio project)
+
+STATUS: Reconstructed Python implementation of the Excel/Power BI workflow.
+It is NOT a transcript of previously executed Python work. Run against your
+own reconciled source files, inspect the results and resolve failures before
+claiming completion or publishing. No company financial data is hardcoded.
+
+HOW TO USE
+  1. Rename this text file to python_financial_analysis.py.
+  2. Install: pip install pandas numpy matplotlib openpyxl
+  3. Option A: place your reconciled workbook in the same directory, with
+     sheets Financial_Master, Peer_Master and Peer_Capital_Allocation.
+     Run: python python_financial_analysis.py --input Financial_Analysis_Workbook.xlsx
+  4. Option B: export/copy the 12-row FactFinancial table to CSV (without
+     totals, with column headers), then run:
+     python python_financial_analysis.py --input FactFinancial.csv
+  5. A workbook containing a FactFinancial sheet is also supported.
+  6. For a common verified FCF period, append --start-year 2025 --end-year 2026.
+  7. Outputs are written to ./python_outputs/ unless --out is specified.
+
+Input must be the cleaned, reconciled consolidated dataset in INR crore,
+NOT a raw Screener export. Recheck annual report page/source logs as needed.
+If a required column name differs, update ALIASES below using the data dictionary.
+Reported Net Cash Flow must mean the pre-FX sum of operating, investing and
+financing cash flows. CapEx and distribution outflows are positive amounts.
+
+FUNCTION/OPERATION GUIDE
+  read_excel / read_csv   Import source data
+  str.strip / replace    Standardize header and cell formatting
+  concat / merge         Append company masters, join allocation on company-year
+  to_numeric / isna      Parse values and distinguish missing data from zero
+  duplicated / groupby   Check uniqueness, company-year grain and coverage
+  sort_values / shift    Previous-year and average-balance calculations
+  pct_change             Annual growth (we use guarded division of shifted values)
+  sum / min_count        Aggregate complete flow periods without hiding missing data
+  pivot / groupby        Compare companies, build expense margin bridge
+  np.divide / where      Safe ratio calculations, no divide-by-zero or fake zeros
+  matplotlib             Produce peer comparison visuals
+  to_csv / savefig       Export reusable tables and charts
+
+All financial ratios follow the definitions used in this project. *_pct values
+are percentages (0-100 scale); *_pp values are percentage-point differences;
+*_x values are multiples. No unsupported forecasting on six annual observations.
+"""
+from __future__ import annotations
+
+import argparse
+import re
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+KEYS = ["Company", "Financial Year"]
+YEARS = list(range(2021, 2027))
+COMPANIES = ["TCS", "INFY"]
+# Values in INR crore, except fiscal year and explicitly named ratios.
+NUMERIC = [
+    "Revenue", "Employee Expenses", "Equipment and Software Costs",
+    "Other Operating Expenses", "Operating Expenses", "Operating Profit Before D&A",
+    "Depreciation and Amortization", "Operating EBIT", "Official Other Income",
+    "Finance Costs", "Exceptional Expenses", "Reported PBT", "Tax Expense",
+    "Consolidated PAT", "PAT Attributable to Owners", "NCI Profit", "Total Assets",
+    "Current Assets", "Current Liabilities", "Non-Current Assets",
+    "Non-Current Liabilities", "Equity Attributable to Owners", "NCI Equity",
+    "Cash and Cash Equivalents", "Total Lease Liabilities", "Trade Receivables",
+    "Operating Cash Flow", "Investing Cash Flow", "Financing Cash Flow", "Cash CapEx",
+    "Reported Net Cash Flow", "Dividends Paid to Owners",
+    "Buyback Cash Outflow Including Costs and Taxes", "Business Acquisitions Net of Cash Acquired",
+]
+OPTIONAL_NUMERIC = ["Foreign Exchange Effect", "Opening Cash Balance", "Reported CapEx Expenditure"]
+# Case/whitespace are standardized first; add actual variants only after checking definitions.
+ALIASES = {
+    "dimcompany": "Company", "company name": "Company", "financial year": "Financial Year",
+    "fiscal year": "Financial Year", "yearnumber": "Financial Year", "year number": "Financial Year",
+    "employee benefit expenses": "Employee Expenses",
+    "equipment and software licence costs": "Equipment and Software Costs",
+    "equipment and software license costs": "Equipment and Software Costs",
+    "operating profit before d&a": "Operating Profit Before D&A",
+    "operating profit before depreciation and amortization": "Operating Profit Before D&A",
+    "depreciation and amortisation": "Depreciation and Amortization",
+    "official total assets": "Total Assets", "tax expenses": "Tax Expense",
+    "non-controlling interests profit": "NCI Profit", "non-controlling interests equity": "NCI Equity",
+    "gross cash capex": "Cash CapEx", "gross cash capex expenditure": "Cash CapEx",
+    "business acquisitions net of cash acquired": "Business Acquisitions Net of Cash Acquired",
+    "buyback cash outflow including costs and taxes": "Buyback Cash Outflow Including Costs and Taxes",
+    "capex verification status": "CapEx Verification Status",
+}
+ALIASES.update({c.casefold(): c for c in KEYS + NUMERIC + OPTIONAL_NUMERIC})
+ALLOCATION_COLS = ["Dividends Paid to Owners", "Buyback Cash Outflow Including Costs and Taxes",
+                   "Business Acquisitions Net of Cash Acquired", "Cash CapEx",
+                   "CapEx Verification Status", "Reported CapEx Expenditure"]
+EXPENSES = {"Employee": "Employee Expenses", "Equipment and software": "Equipment and Software Costs",
+            "Other operating expenses": "Other Operating Expenses", "Depreciation": "Depreciation and Amortization"}
+COLORS = {"TCS": "#244A73", "INFY": "#0D9488"}
+TOL_CRORE = 0.01   # rounding tolerance for reconciled source figures, in crore
+TOL_PP = 0.0001    # numerical precision tolerance, in percentage points
+
+
+def standardize_header(name):
+    """Normalize imported column names; do not conflate different financial definitions."""
+    s = re.sub(r"\s+", " ", str(name)).strip()
+    # Power BI exports may include table[column] or expanded-query prefixes.
+    s = re.sub(r"^.*\[([^\[\]]+)\]$", r"\1", s)
+    s = re.sub(r"^(?:Staging_CapitalAllocation|tblCapitalAllocation|FactFinancial)\.", "", s, flags=re.I)
+    return ALIASES.get(s.casefold(), s)
+
+
+def standardize_keys(frame, forced_company=None):
+    """Normalize names/FY labels; exclude embedded subtotal/summary rows only."""
+    df = frame.copy()
+    df.columns = [standardize_header(c) for c in df.columns]
+    if df.columns.duplicated().any():
+        raise ValueError(f"Duplicate standardized headers: {list(df.columns[df.columns.duplicated()])}")
+    if "Company" not in df and forced_company:
+        df["Company"] = forced_company
+    if any(c not in df for c in KEYS):
+        raise ValueError(f"Missing source key(s): {KEYS}. Found: {list(df.columns)}")
+    company_aliases = {"TCS": "TCS", "TATA CONSULTANCY SERVICES": "TCS",
+                       "TATA CONSULTANCY SERVICES LIMITED": "TCS", "INFY": "INFY",
+                       "INFOSYS": "INFY", "INFOSYS LIMITED": "INFY", "INFOSYS LTD": "INFY"}
+    df["Company"] = df["Company"].astype("string").str.strip().str.upper().map(company_aliases)
+    raw_year = df["Financial Year"].astype("string").str.strip()
+    # Expected FY2021 or 2021; also accept FY 2021 and Mar-21/Mar-2021.
+    year = raw_year.str.extract(r"(?i)^(?:FY\s*)?(20\d{2})(?:\.0)?$", expand=False)
+    march = raw_year.str.extract(r"(?i)^Mar[- /](?:20)?(\d{2})$", expand=False)
+    year = year.fillna("20" + march)
+    df["YearNumber"] = pd.to_numeric(year, errors="coerce")
+    valid = df["Company"].isin(COMPANIES) & df["YearNumber"].isin(YEARS)
+    print(f"Excluded {int((~valid).sum())} non-company-year / out-of-scope rows.")
+    df = df.loc[valid].copy()
+    if forced_company and not df["Company"].eq(forced_company).all():
+        raise ValueError(f"Unexpected company in {forced_company} source.")
+    df["YearNumber"] = df["YearNumber"].astype(int)
+    df["Financial Year"] = "FY" + df["YearNumber"].astype(str)
+    return df
+
+
+def numeric_values(series, name):
+    """Parse INR numbers (including Indian grouping); blanks/dashes stay missing."""
+    clean = series.astype("string").str.strip().str.replace(",", "", regex=False)
+    clean = clean.str.replace(r"^\((.*)\)$", r"-\1", regex=True)
+    clean = clean.replace(["", "-", "—", "–", "NA", "N/A", "null", "None", "nan"], pd.NA)
+    result = pd.to_numeric(clean, errors="coerce")
+    invalid = clean.notna() & result.isna()
+    if invalid.any():
+        raise ValueError(f"Non-numeric values in {name}: {clean[invalid].tolist()[:8]}")
+    return result.astype(float)
+
+
+def assert_unique(df, label):
+    """Abort before merge if company-year is duplicated."""
+    duplicates = df.loc[df.duplicated(KEYS, keep=False), KEYS]
+    if not duplicates.empty:
+        raise ValueError(f"Duplicate company-year keys in {label}:\n{duplicates.to_string(index=False)}")
+
+
+def load_source(path, tcs_sheet, infy_sheet, allocation_sheet):
+    """Read already-combined CSV/FactFinancial sheet OR append masters and merge allocation."""
+    if path.suffix.lower() == ".csv":
+        return standardize_keys(pd.read_csv(path, dtype=object))
+    if path.suffix.lower() not in {".xlsx", ".xlsm"}:
+        raise ValueError("Use a reconciled .xlsx/.xlsm workbook or .csv fact table.")
+    with pd.ExcelFile(path) as book:
+        if "FactFinancial" in book.sheet_names:
+            return standardize_keys(pd.read_excel(book, sheet_name="FactFinancial", dtype=object))
+        for name in [tcs_sheet, infy_sheet, allocation_sheet]:
+            if name not in book.sheet_names:
+                raise ValueError(f"Sheet {name!r} not found. Available: {book.sheet_names}")
+        tcs = standardize_keys(pd.read_excel(book, sheet_name=tcs_sheet, dtype=object), "TCS")
+        infy = standardize_keys(pd.read_excel(book, sheet_name=infy_sheet, dtype=object), "INFY")
+        alloc = standardize_keys(pd.read_excel(book, sheet_name=allocation_sheet, dtype=object))
+    # Append by standardized column names, not by column positions.
+    core = pd.concat([tcs, infy], ignore_index=True, sort=False)
+    assert_unique(core, "appended masters")
+    assert_unique(alloc, "capital allocation")
+    cols = [c for c in ALLOCATION_COLS if c in alloc.columns]
+    alloc = alloc[KEYS + cols]
+    # Use outer merge to expose a missing or extra record; one-to-one validation prevents duplication.
+    merged = core.merge(alloc, on=KEYS, how="outer", validate="one_to_one", indicator=True,
+                        suffixes=("", "__allocation"))
+    if not merged["_merge"].eq("both").all():
+        raise ValueError("Unmatched financial/allocation keys:\n" +
+                         merged.loc[merged["_merge"].ne("both"), KEYS + ["_merge"]].to_string(index=False))
+    merged = merged.drop(columns="_merge")
+    for c in cols:
+        other = c + "__allocation"
+        if other not in merged:
+            continue
+        if c in NUMERIC + OPTIONAL_NUMERIC:
+            a, b = numeric_values(merged[c], c), numeric_values(merged[other], other)
+            conflict = a.notna() & b.notna() & (a - b).abs().gt(TOL_CRORE)
+            if conflict.any():
+                raise ValueError(f"Master/allocation conflict in {c}; inspect {merged.loc[conflict, KEYS].to_dict('records')}")
+            merged[c] = a.combine_first(b)
+        else:
+            merged[c] = merged[c].combine_first(merged[other])
+        merged = merged.drop(columns=other)
+    return merged
+
+
+def profile(df):
+    """Create a reproducible data-profiling table."""
+    return pd.DataFrame({"column": df.columns, "dtype": df.dtypes.astype(str).values,
+                         "missing_count": df.isna().sum().values,
+                         "unique_count": df.nunique(dropna=True).values})
+
+
+def clean_and_validate(raw):
+    """Validate exact 12-row grain, standardize numbers, and retain known missing values."""
+    df = raw.copy()
+    missing_columns = [c for c in NUMERIC if c not in df]
+    if missing_columns:
+        raise ValueError("Missing required columns (check source definitions/ALIASES): " + str(missing_columns))
+    for c in NUMERIC + OPTIONAL_NUMERIC:
+        if c in df:
+            df[c] = numeric_values(df[c], c)
+    assert_unique(df, "FactFinancial")
+    expected = set((c, f"FY{y}") for c in COMPANIES for y in YEARS)
+    actual = set(map(tuple, df[KEYS].itertuples(index=False, name=None)))
+    if actual != expected or len(df) != 12:
+        raise ValueError(f"Expected 12 company-years; missing={expected-actual}, unexpected={actual-expected}")
+    required_values = [c for c in NUMERIC if c not in {"Cash CapEx", "Business Acquisitions Net of Cash Acquired"}]
+    missing = df[required_values].isna().sum()
+    if missing.gt(0).any():
+        raise ValueError("Unexpected missing core data; resolve source first:\n" + missing[missing.gt(0)].to_string())
+    # Documented project limitation: Infosys gross cash CapEx was unverified FY2021-24.
+    # Do not substitute reported/net CapEx or zero for gross figures.
+    known_unverified = df["Company"].eq("INFY") & df["YearNumber"].le(2024)
+    if "CapEx Verification Status" in df:
+        status = df["CapEx Verification Status"].astype("string").str.lower().str.replace(r"[\s_-]+", "", regex=True)
+        known_unverified |= status.str.contains("unverified|unavailable|notverified", na=False)
+    if df.loc[known_unverified, "Cash CapEx"].notna().any():
+        print("WARNING: withholding unverified gross CapEx; see the source reconciliation log.")
+    df.loc[known_unverified, "Cash CapEx"] = np.nan
+    # Acquisition blanks stay missing; reported confirmed zero stays zero.
+    for c in ["Cash CapEx", "Dividends Paid to Owners", "Buyback Cash Outflow Including Costs and Taxes",
+              "Business Acquisitions Net of Cash Acquired"]:
+        if df[c].lt(0).any():
+            raise ValueError(f"{c} must be standardized to a positive outflow amount before analysis.")
+    if df["Revenue"].le(0).any():
+        raise ValueError("Revenue must be positive for the percentage/CAGR definitions used here.")
+    # Limit the exported model to required/optional financial columns and verification status.
+    keep = KEYS + ["YearNumber"] + NUMERIC + [c for c in OPTIONAL_NUMERIC + ["CapEx Verification Status"] if c in df]
+    return df[keep].sort_values(["Company", "YearNumber"]).reset_index(drop=True)
+
+
+def safe_divide(a, b):
+    """Return NaN on missing inputs or zero denominators; never infinity."""
+    a1, b1 = np.broadcast_arrays(np.asarray(a, dtype=float), np.asarray(b, dtype=float))
+    out = np.full(a1.shape, np.nan, dtype=float)
+    np.divide(a1, b1, out=out, where=np.isfinite(a1) & np.isfinite(b1) & (b1 != 0))
+    return float(out) if out.ndim == 0 else out
+
+
+def strict_sum(s):
+    """Return a period total only if every selected company-year observation is present."""
+    return s.sum(min_count=len(s)) if len(s) else np.nan
+
+
+def financial_reconciliation(df):
+    """Independent, row-level accounting checks; no grand-total cancellation."""
+    tests = {
+        "Operating expenses": df["Employee Expenses"] + df["Equipment and Software Costs"] + df["Other Operating Expenses"] - df["Operating Expenses"],
+        "Operating profit before D&A": df["Revenue"] - df["Operating Expenses"] - df["Operating Profit Before D&A"],
+        "Operating EBIT": df["Operating Profit Before D&A"] - df["Depreciation and Amortization"] - df["Operating EBIT"],
+        "PBT": df["Operating EBIT"] + df["Official Other Income"] - df["Finance Costs"] - df["Exceptional Expenses"] - df["Reported PBT"],
+        "Consolidated PAT": df["Reported PBT"] - df["Tax Expense"] - df["Consolidated PAT"],
+        "PAT attribution": df["PAT Attributable to Owners"] + df["NCI Profit"] - df["Consolidated PAT"],
+        "Asset total": df["Current Assets"] + df["Non-Current Assets"] - df["Total Assets"],
+        "Balance sheet": df["Current Liabilities"] + df["Non-Current Liabilities"] + df["Equity Attributable to Owners"] + df["NCI Equity"] - df["Total Assets"],
+        "Cash flow (pre-FX)": df["Operating Cash Flow"] + df["Investing Cash Flow"] + df["Financing Cash Flow"] - df["Reported Net Cash Flow"],
+    }
+    if {"Foreign Exchange Effect", "Opening Cash Balance"}.issubset(df.columns):
+        tests["Closing cash after FX"] = df["Opening Cash Balance"] + df["Reported Net Cash Flow"] + df["Foreign Exchange Effect"] - df["Cash and Cash Equivalents"]
+    parts = []
+    for name, difference in tests.items():
+        part = df[KEYS].copy()
+        part["check"] = name
+        part["difference_crore"] = difference
+        part["status"] = np.select([difference.isna(), difference.abs().gt(TOL_CRORE)], ["NOT AVAILABLE", "FAIL"], default="PASS")
+        parts.append(part)
+    return pd.concat(parts, ignore_index=True)
+
+
+def annual_metrics(df):
+    """Growth, profitability, liquidity, capital efficiency, cash and allocation metrics."""
+    x = df.copy().sort_values(["Company", "YearNumber"])
+    g = x.groupby("Company", sort=False)
+    for c, new in [("Revenue", "revenue_yoy_pct"), ("Operating EBIT", "ebit_yoy_pct"),
+                   ("PAT Attributable to Owners", "pat_yoy_pct")]:
+        previous = g[c].shift(1)
+        x[new] = (safe_divide(x[c], previous) - 1) * 100
+    # Profitability and expense structure (revenue-weighted when aggregated).
+    for c, new in [("Operating Profit Before D&A", "ebitda_margin_pct"),
+                   ("Operating EBIT", "ebit_margin_pct"), ("PAT Attributable to Owners", "owners_net_margin_pct"),
+                   ("Operating Expenses", "operating_expense_ratio_pct"), ("Employee Expenses", "employee_expense_pct"),
+                   ("Equipment and Software Costs", "equipment_software_pct"),
+                   ("Other Operating Expenses", "other_operating_expense_pct"), ("Depreciation and Amortization", "depreciation_pct")]:
+        x[new] = safe_divide(x[c], x["Revenue"]) * 100
+    x["calculated_ebit_margin_pct"] = 100 - x[["employee_expense_pct", "equipment_software_pct", "other_operating_expense_pct", "depreciation_pct"]].sum(axis=1, min_count=4)
+    x["ebit_margin_validation_pp"] = x["calculated_ebit_margin_pct"] - x["ebit_margin_pct"]
+    # Liquidity: closing balance sheet values, not sums across years.
+    x["current_ratio_x"] = safe_divide(x["Current Assets"], x["Current Liabilities"])
+    x["cash_ratio_x"] = safe_divide(x["Cash and Cash Equivalents"], x["Current Liabilities"])
+    x["working_capital_crore"] = x["Current Assets"] - x["Current Liabilities"]
+    x["capital_employed_crore"] = x["Total Assets"] - x["Current Liabilities"]
+    for c, new in [("Total Assets", "avg_assets_crore"), ("Equity Attributable to Owners", "avg_owners_equity_crore"),
+                   ("Trade Receivables", "avg_receivables_crore"), ("capital_employed_crore", "avg_capital_employed_crore")]:
+        x[new] = (x[c] + x.groupby("Company")[c].shift(1)) / 2
+    # FY2021 has no opening balance; NaN is intentional.
+    x["roa_pct"] = safe_divide(x["Consolidated PAT"], x["avg_assets_crore"]) * 100
+    x["roe_pct"] = safe_divide(x["PAT Attributable to Owners"], x["avg_owners_equity_crore"]) * 100
+    x["roce_pct"] = safe_divide(x["Operating EBIT"], x["avg_capital_employed_crore"]) * 100
+    x["asset_turnover_x"] = safe_divide(x["Revenue"], x["avg_assets_crore"])
+    x["equity_multiplier_x"] = safe_divide(x["avg_assets_crore"], x["avg_owners_equity_crore"])
+    x["dupont_roe_pct"] = x["owners_net_margin_pct"] * x["asset_turnover_x"] * x["equity_multiplier_x"]
+    x["dupont_validation_pp"] = x["dupont_roe_pct"] - x["roe_pct"]
+    x["receivables_turnover_x"] = safe_divide(x["Revenue"], x["avg_receivables_crore"])
+    x["receivable_days"] = safe_divide(365, x["receivables_turnover_x"])  # total revenue proxy, fixed 365 days
+    # Cash quality and capital allocation: missing CapEx is NOT zero.
+    x["cash_conversion_x"] = safe_divide(x["Operating Cash Flow"], x["Consolidated PAT"])
+    x["ocf_margin_pct"] = safe_divide(x["Operating Cash Flow"], x["Revenue"]) * 100
+    x["capex_coverage_pct"] = x["Cash CapEx"].notna().astype(int) * 100
+    x["gross_fcf_crore"] = x["Operating Cash Flow"] - x["Cash CapEx"]
+    x["gross_fcf_margin_pct"] = safe_divide(x["gross_fcf_crore"], x["Revenue"]) * 100
+    x["shareholder_outflow_crore"] = x["Dividends Paid to Owners"] + x["Buyback Cash Outflow Including Costs and Taxes"]
+    x["ocf_payout_pct"] = safe_divide(x["shareholder_outflow_crore"], x["Operating Cash Flow"]) * 100
+    x["fcf_payout_pct"] = safe_divide(x["shareholder_outflow_crore"], x["gross_fcf_crore"]) * 100
+    x["fcf_after_shareholders_crore"] = x["gross_fcf_crore"] - x["shareholder_outflow_crore"]
+    x["acquisition_to_ocf_pct"] = safe_divide(x["Business Acquisitions Net of Cash Acquired"], x["Operating Cash Flow"]) * 100
+    return x
+
+
+def cagr(start, end, intervals):
+    """Annualized endpoint growth. One year or nonpositive/missing inputs -> NaN."""
+    if intervals <= 0 or not np.isfinite(start) or not np.isfinite(end) or start <= 0 or end <= 0:
+        return np.nan
+    return ((end / start) ** (1 / intervals) - 1) * 100
+
+
+def period_summary(annual, start_year, end_year):
+    """Period flow metrics and latest selected-year snapshots, separately by company."""
+    selected = annual[annual["YearNumber"].between(start_year, end_year)]
+    results = []
+    for company, s in selected.groupby("Company"):
+        s = s.sort_values("YearNumber")
+        first, last = s.iloc[0], s.iloc[-1]
+        years = int(last["YearNumber"] - first["YearNumber"])
+        rev, ebit, pat, owners, ocf = [strict_sum(s[c]) for c in ["Revenue", "Operating EBIT", "Consolidated PAT", "PAT Attributable to Owners", "Operating Cash Flow"]]
+        capex, acquisitions = [strict_sum(s[c]) for c in ["Cash CapEx", "Business Acquisitions Net of Cash Acquired"]]
+        div, buyback = [strict_sum(s[c]) for c in ["Dividends Paid to Owners", "Buyback Cash Outflow Including Costs and Taxes"]]
+        fcf, outflow = ocf - capex, div + buyback
+        r = {"Company": company, "start_year": int(first["YearNumber"]), "end_year": int(last["YearNumber"]),
+             "intervals": years, "revenue_crore": rev, "operating_ebit_crore": ebit,
+             "owners_pat_crore": owners, "consolidated_pat_crore": pat,
+             "revenue_cagr_pct": cagr(first["Revenue"], last["Revenue"], years),
+             "ebit_cagr_pct": cagr(first["Operating EBIT"], last["Operating EBIT"], years),
+             "pat_cagr_pct": cagr(first["PAT Attributable to Owners"], last["PAT Attributable to Owners"], years),
+             "ebit_margin_pct": safe_divide(ebit, rev)*100, "owners_net_margin_pct": safe_divide(owners, rev)*100,
+             "ocf_crore": ocf, "cash_conversion_x": safe_divide(ocf, pat), "ocf_margin_pct": safe_divide(ocf, rev)*100,
+             "gross_capex_coverage_pct": s["Cash CapEx"].notna().mean()*100, "gross_capex_crore": capex,
+             "gross_fcf_crore": fcf, "gross_fcf_margin_pct": safe_divide(fcf, rev)*100,
+             "dividends_crore": div, "buybacks_crore": buyback, "shareholder_outflow_crore": outflow,
+             "ocf_payout_pct": safe_divide(outflow, ocf)*100, "fcf_payout_pct": safe_divide(outflow, fcf)*100,
+             "fcf_after_shareholders_crore": fcf-outflow, "acquisitions_crore": acquisitions,
+             "acquisition_to_ocf_pct": safe_divide(acquisitions, ocf)*100,
+             "acquisition_coverage_pct": s["Business Acquisitions Net of Cash Acquired"].notna().mean()*100}
+        for m in ["current_ratio_x", "cash_ratio_x", "working_capital_crore", "avg_assets_crore", "avg_owners_equity_crore",
+                  "avg_capital_employed_crore", "roa_pct", "roe_pct", "roce_pct", "asset_turnover_x", "equity_multiplier_x", "receivable_days"]:
+            r["snapshot_" + m] = last[m]
+        results.append(r)
+    return pd.DataFrame(results)
+
+
+def margin_bridge(group, period):
+    """Fixed comparison TCS minus INFY: expense shares INFY minus TCS explain the gap."""
+    totals = group.groupby("Company")[["Revenue", "Operating EBIT", *EXPENSES.values()]].agg(strict_sum)
+    if set(totals.index) != set(COMPANIES):
+        raise ValueError("Both companies are needed for margin bridge.")
+    contribution = []
+    gap = (safe_divide(totals.loc["TCS", "Operating EBIT"], totals.loc["TCS", "Revenue"]) -
+           safe_divide(totals.loc["INFY", "Operating EBIT"], totals.loc["INFY", "Revenue"])) * 100
+    for label, field in EXPENSES.items():
+        t = safe_divide(totals.loc["TCS", field], totals.loc["TCS", "Revenue"]) * 100
+        i = safe_divide(totals.loc["INFY", field], totals.loc["INFY", "Revenue"]) * 100
+        contribution.append({"period": period, "driver": label, "tcs_ratio_pct": t,
+                             "infy_ratio_pct": i, "contribution_pp": i-t})
+    result = pd.DataFrame(contribution)
+    total = strict_sum(result["contribution_pp"])
+    result["ebit_margin_gap_pp"] = gap
+    result["bridge_validation_pp"] = gap - total
+    return result
+
+
+def analytical_checks(annual, bridge):
+    """Check each annual row and peer year separately; FY2021 DuPont must be unavailable."""
+    rows = []
+    for _, r in annual.iterrows():
+        for check, col in [("EBIT margin decomposition", "ebit_margin_validation_pp"), ("DuPont ROE", "dupont_validation_pp")]:
+            v = r[col]
+            if check == "DuPont ROE" and r["YearNumber"] == 2021:
+                status = "NOT APPLICABLE" if pd.isna(v) else "FAIL"
+            else:
+                status = "PASS" if pd.notna(v) and abs(v) <= TOL_PP else "FAIL"
+            rows.append({"Company": r["Company"], "period": r["Financial Year"], "check": check,
+                         "difference_pp": v, "status": status})
+    for period, s in bridge.groupby("period"):
+        v = s["bridge_validation_pp"].iloc[0]
+        rows.append({"Company": "TCS vs INFY", "period": period, "check": "Expense margin bridge",
+                     "difference_pp": v, "status": "PASS" if pd.notna(v) and abs(v) <= TOL_PP else "FAIL"})
+    return pd.DataFrame(rows)
+
+
+def make_charts(annual, bridge, out):
+    """Illustrate selected analytical results; consistent axes/colors; missing values stay gaps."""
+    charts = out / "charts"
+    charts.mkdir(parents=True, exist_ok=True)
+    def lines(column, title, ylabel, name):
+        fig, ax = plt.subplots(figsize=(9, 4.8))
+        for co in COMPANIES:
+            s = annual[annual["Company"].eq(co)]
+            ax.plot(s["YearNumber"], s[column], marker="o", color=COLORS[co], label=co, linewidth=2)
+        ax.set(title=title, ylabel=ylabel, xlabel="Financial year (ended March)", xticks=YEARS)
+        ax.grid(axis="y", alpha=.2); ax.legend(frameon=False)
+        fig.tight_layout(); fig.savefig(charts / name, dpi=180); plt.close(fig)
+    lines("Revenue", "Revenue growth and scale", "INR crore", "01_revenue.png")
+    lines("ebit_margin_pct", "Operating EBIT margin", "%", "02_ebit_margin.png")
+    lines("receivable_days", "Receivables efficiency (revenue-based proxy)", "Days", "03_receivable_days.png")
+    lines("cash_conversion_x", "Operating cash conversion", "OCF / consolidated PAT (x)", "04_cash_conversion.png")
+    lines("gross_fcf_crore", "Gross free cash flow | INFY FY2021-24 unavailable", "INR crore", "05_gross_fcf.png")
+    latest = bridge[bridge["period"].eq("FY2026")]
+    fig, ax = plt.subplots(figsize=(9, 4.8))
+    values = latest["contribution_pp"]
+    ax.barh(latest["driver"], values, color=np.where(values >= 0, "#0D9488", "#DC2626"))
+    ax.axvline(0, color="#444444", linewidth=1); ax.set_xlabel("Contribution (percentage points)")
+    ax.set_title("FY2026 operating margin gap: TCS minus INFY")
+    ax.grid(axis="x", alpha=.2); fig.tight_layout(); fig.savefig(charts / "06_margin_bridge.png", dpi=180); plt.close(fig)
+    fig, axs = plt.subplots(1, 2, sharey=True, figsize=(10, 4.8))
+    for ax, company in zip(axs, COMPANIES):
+        s = annual[annual["Company"].eq(company)]
+        a, b = s["Dividends Paid to Owners"], s["Buyback Cash Outflow Including Costs and Taxes"]
+        ax.bar(s["YearNumber"], a, label="Dividends", color="#64748B")
+        ax.bar(s["YearNumber"], b, bottom=a, label="Buybacks", color="#D97706")
+        ax.set_title(company); ax.set_xticks(YEARS); ax.tick_params(axis="x", labelrotation=45)
+        ax.grid(axis="y", alpha=.2)
+    axs[0].set_ylabel("INR crore"); axs[1].legend(frameon=False)
+    fig.suptitle("Shareholder cash distributions"); fig.tight_layout(); fig.savefig(charts / "07_shareholder_distributions.png", dpi=180); plt.close(fig)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Reproduce TCS/Infosys FY2021-2026 financial analysis in Python.")
+    parser.add_argument("--input", required=True, type=Path)
+    parser.add_argument("--out", type=Path, default=Path("python_outputs"))
+    parser.add_argument("--tcs-sheet", default="Financial_Master")
+    parser.add_argument("--infy-sheet", default="Peer_Master")
+    parser.add_argument("--allocation-sheet", default="Peer_Capital_Allocation")
+    parser.add_argument("--start-year", type=int, default=2021)
+    parser.add_argument("--end-year", type=int, default=2026)
+    args = parser.parse_args()
+    if not 2021 <= args.start_year <= args.end_year <= 2026:
+        parser.error("Select a valid period between FY2021 and FY2026.")
+    args.out.mkdir(parents=True, exist_ok=True)
+    raw = load_source(args.input, args.tcs_sheet, args.infy_sheet, args.allocation_sheet)
+    profile(raw).to_csv(args.out / "profile_before_numeric_cleaning.csv", index=False)
+    df = clean_and_validate(raw)
+    df.to_csv(args.out / "fact_financial_clean.csv", index=False)
+    profile(df).to_csv(args.out / "profile_after_cleaning.csv", index=False)
+    df[NUMERIC].describe().T.to_csv(args.out / "descriptive_statistics.csv")
+    completeness = df.groupby(KEYS).size().unstack(fill_value=0)
+    completeness.to_csv(args.out / "company_year_completeness.csv")
+    checks = financial_reconciliation(df)
+    checks.to_csv(args.out / "financial_reconciliations.csv", index=False)
+    annual = annual_metrics(df)
+    annual.to_csv(args.out / "annual_financial_metrics.csv", index=False)
+    coverage = annual.pivot(index="Company", columns="Financial Year", values="capex_coverage_pct")
+    coverage.to_csv(args.out / "capex_coverage.csv")
+    summary = period_summary(annual, args.start_year, args.end_year)
+    summary.to_csv(args.out / "selected_period_summary.csv", index=False)
+    period_summary(annual, 2021, 2026).to_csv(args.out / "full_period_summary.csv", index=False)
+    period_summary(annual, 2025, 2026).to_csv(args.out / "common_fcf_period_summary.csv", index=False)
+    bridge = pd.concat([margin_bridge(s, f"FY{year}") for year, s in df.groupby("YearNumber")], ignore_index=True)
+    bridge.to_csv(args.out / "annual_margin_bridge.csv", index=False)
+    selected = df[df["YearNumber"].between(args.start_year, args.end_year)]
+    margin_bridge(selected, f"FY{args.start_year}-FY{args.end_year}").to_csv(args.out / "selected_period_margin_bridge.csv", index=False)
+    analytics = analytical_checks(annual, bridge)
+    analytics.to_csv(args.out / "analytical_reconciliations.csv", index=False)
+    qa = pd.DataFrame([{"fact_records": len(df), "duplicate_keys": int(df.duplicated(KEYS).sum()),
+                       "financial_check_failures": int(checks["status"].eq("FAIL").sum()),
+                       "financial_checks_unavailable": int(checks["status"].eq("NOT AVAILABLE").sum()),
+                       "analytical_check_failures": int(analytics["status"].eq("FAIL").sum()),
+                       "gross_capex_coverage_pct": df["Cash CapEx"].notna().mean()*100}])
+    qa.to_csv(args.out / "qa_summary.csv", index=False)
+    make_charts(annual, bridge, args.out)
+    print("\nDATA QUALITY SUMMARY\n", qa.to_string(index=False))
+    print("\nFY2026 CHECKS\n", annual.loc[annual["YearNumber"].eq(2026), ["Company", "Revenue", "ebit_margin_pct", "roa_pct", "roe_pct", "roce_pct", "receivable_days", "cash_conversion_x", "gross_fcf_crore"]].to_string(index=False))
+    print("\nSelected period summary:\n", summary[["Company", "revenue_cagr_pct", "ebit_cagr_pct", "pat_cagr_pct", "gross_capex_coverage_pct", "gross_fcf_crore", "fcf_payout_pct"]].to_string(index=False))
+    print(f"\nOutputs: {args.out.resolve()}")
+    if qa[["financial_check_failures", "analytical_check_failures"]].to_numpy().sum() or qa["financial_checks_unavailable"].iloc[0]:
+        print("WARNING: Review QA exceptions and unavailable checks before publishing. Source verification remains necessary even when mathematical checks pass.")
+        return 2
+    print("Mathematical checks passed. Compare against the annual-report source logs before publishing.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+# EXPECTED BENCHMARKS FROM THIS PROJECT (not embedded input data):
+# 12 records, 0 duplicates; verified gross CapEx availability 8/12 = 66.67%.
+# FY2026: TCS revenue 267021, EBIT margin 25.03%, ROE 48.72%, ROCE 58.61%,
+#         FCF 48057; INFY revenue 178650, EBIT margin 20.92%, ROE 31.21%,
+#         ROCE 35.65%, FCF 30988. EBIT margin gap ~4.11 pp.
+# FY2021-2026: revenue CAGR TCS 10.22%, INFY 12.20%; INFY full-period gross FCF unavailable.
+# FY2025-2026: gross FCF TCS 93104, INFY 64274; remaining FCF after shareholder
+# outflows TCS 8803, INFY 7276. Investigate differences from your final model.
+# Do not treat mathematical agreement as an independent annual report verification.

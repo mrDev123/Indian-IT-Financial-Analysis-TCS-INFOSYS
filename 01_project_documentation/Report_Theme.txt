@@ -1,0 +1,10 @@
+{
+  "name": "TCS INFY",
+  "dataColors": ["#0D9488", "#244A73", "#D97706", "#DC2626"],
+  "textClasses": {
+    "title": { "fontFace": "Segoe UI", "fontSize": 14 },
+    "label": { "fontFace": "Segoe UI" },
+    "header": { "fontFace": "Segoe UI" },
+    "callout": { "fontFace": "Segoe UI", "fontSize": 28 }
+  }
+}
